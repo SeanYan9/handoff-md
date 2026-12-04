@@ -6,6 +6,10 @@ __pycache__/
 .tmp-*/
 *.tmp
 
+# one-off publishing helpers (this machine only)
+.push/
+PUSH.cmd
+
 # per-project machine state (dedup hashes) — see README
 .handoff/
 

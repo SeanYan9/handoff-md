@@ -122,6 +122,12 @@ python scripts/handoff.py prune   --cwd . --hard     # 真删
 - **没有语义检索。** 想要「回忆我们上次聊 X 说了啥」，那是另一类记忆工具的事。这里刻意是一个可 grep、可 diff 的平铺日志。
 - **单机。** 文件跟着项目文件夹走；不同步文件夹就没有同步。这是不依赖账号的代价。
 
+## 与 handoff-agent 的关系
+
+[handoff-agent](https://github.com/SeanYan9/handoff-agent) 是同一问题的第一版实现（2026-08，JS hooks，面向 Reasonix 宿主）：靠 `PreCompact` 在上下文到 80% 时触发，**由模型自己判断该写什么**。它的问题不是思路错，而是最后一个环节不闭合 —— 判断和记录都压在模型身上，模型忘了就没了，而且只在 Reasonix 里能跑。
+
+这个仓库是同一套想法的重构：把"记录"从模型手里拿走，交给钩子机械执行；把"只在 Reasonix 能跑"改成"三家通用"。老仓库保留原样作为历史参考。
+
 ## 测试
 
 ```bash

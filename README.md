@@ -124,6 +124,12 @@ python scripts/handoff.py prune   --cwd . --hard     # actually delete
 - **No semantic search.** If you want "recall what we said about X", pair it with a real memory tool. This is deliberately a flat log you can grep and diff.
 - **One machine.** The file rides along with the project folder; if you don't sync the folder, you don't get sync. That's the trade for not depending on an account.
 
+## Relation to `handoff-agent`
+
+[handoff-agent](https://github.com/SeanYan9/handoff-agent) is the first take on the same problem (Aug 2026, JS hooks, Reasonix host): it fires on `PreCompact` at ~80% context and **lets the model decide what to write**. The idea wasn't wrong — the last link wasn't closed. Judgement and recording both lived in the model, so a forgetful turn lost the state, and it only ran under Reasonix.
+
+This repo is the same idea, restructured: recording is taken out of the model's hands and given to the hook, and "only works under Reasonix" becomes "works under all three". The old repo stays as-is for reference.
+
 ## Tests
 
 ```bash
