@@ -20,6 +20,8 @@
 
 文件上半部分归你：当前状态、待办、关键决策。脚本永远不碰。只有下半部分的滚动日志是机器维护的。
 
+![AI 说完一轮，文档里多一行](assets/demo.gif)
+
 ## 它到底解决了什么
 
 ```
@@ -48,9 +50,14 @@ Stop 钩子  ──stdin──▶  handoff.py hook
 
 | 客户端 | 钩子事件 | `last_assistant_message` |
 |---|---|---|
-| Claude Code | `Stop` / `SubagentStop` | 有（官方字段） |
+| Claude Code | `Stop` / `SubagentStop` / `PreCompact` | 有（官方字段） |
 | CodeBuddy | `Stop` | 有 |
 | WorkBuddy | `Stop` | 有 |
+
+`PreCompact` 比看上去重要：它在上下文**被压缩之前**触发，而压缩之后不会再有一次
+`Stop` —— 也就是说，一轮对话如果是被压缩结束的，只挂 `Stop` 就会整段丢掉。
+这样写进去的条目带 `（压缩前·auto）` 标记。不认识这个事件的老客户端，
+用 `install.py --events Stop` 只装 `Stop`。
 
 如果某个客户端没传 `last_assistant_message`，脚本会退回解析 `transcript_path`（JSONL）的尾部，老版本也能用。
 
@@ -127,6 +134,8 @@ cp config.example.json config.json
 
 **为什么 `.handoff/` 进 gitignore，而文档本身不进？** 状态目录里只有去重哈希，纯本机噪声。文档本身往往值得提交 —— 它会变成这个项目的决策日志，能在 PR 里 review。
 
+展开版（三个失败模式是怎么逼出这套设计的）：[docs/why-not-claude-md.md](docs/why-not-claude-md.md)。
+
 ## 已知局限（别期待它做不到的事）
 
 - **摘要可能抓错行。** 启发式的通病。用 `note` 手动纠。
@@ -146,6 +155,10 @@ cp config.example.json config.json
 ```bash
 python tests/test_smoke.py
 ```
+
+## 更新日志
+
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 `0.2.0`。
 
 ## 许可证
 

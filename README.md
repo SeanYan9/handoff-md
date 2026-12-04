@@ -20,6 +20,8 @@ No tokens. No model call. No sync service. The file lives in the project folder,
 
 The top of the file is yours — current state, TODO, decisions. The script never touches it. Only the rolling log at the bottom is machine-maintained.
 
+![the agent finishes a turn, one line appears in the doc](assets/demo.gif)
+
 ---
 
 ## How it works
@@ -50,9 +52,15 @@ Same payload shape across clients, so one script serves all of them:
 
 | Client | Hook event | `last_assistant_message` |
 |---|---|---|
-| Claude Code | `Stop` / `SubagentStop` | yes (official field) |
+| Claude Code | `Stop` / `SubagentStop` / `PreCompact` | yes (official field) |
 | CodeBuddy | `Stop` | yes |
 | WorkBuddy | `Stop` | yes |
+
+`PreCompact` matters more than it looks: it fires *before* the context is
+compressed, and no `Stop` follows that compression — so a turn that ends by
+compaction would otherwise be lost. Entries written this way are tagged
+`（压缩前·auto）`. Old clients that do not know the event can be installed with
+`install.py --events Stop`.
 
 If a client omits `last_assistant_message`, the script falls back to parsing the tail of `transcript_path` (JSONL), so older versions still work.
 
@@ -131,6 +139,9 @@ apply, so a plain checkout works with zero setup.
 
 **Why is the doc not in `.gitignore` while `.handoff/` is?** The state directory holds only dedup hashes — machine-local noise. The doc itself is often worth committing: it becomes the project's decision log, reviewable in PRs.
 
+Longer version, with the three failure modes that shaped the design:
+[docs/why-not-claude-md.md](docs/why-not-claude-md.md) (中文).
+
 ## Known limitations
 
 - **The summary can pick the wrong line.** It is a heuristic. `note` exists for that.
@@ -150,6 +161,10 @@ This repo is the same idea, restructured: recording is taken out of the model's 
 ```bash
 python tests/test_smoke.py
 ```
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md). Current: `0.2.0`.
 
 ## License
 
