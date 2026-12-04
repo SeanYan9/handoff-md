@@ -75,7 +75,9 @@ def save_json(path: str, data: dict) -> str:
 
 
 def build_command(python: str) -> str:
-    return f'{python} "{SCRIPT}" hook'
+    # Quote the interpreter too: on Windows it very often lives under
+    # "C:/Program Files/...", and an unquoted space breaks the hook silently.
+    return f'"{python}" "{SCRIPT}" hook'
 
 
 def has_ours(data: dict) -> bool:
@@ -127,7 +129,10 @@ def main() -> int:
     ap.add_argument("--yes", action="store_true", help="do not prompt")
     a = ap.parse_args()
 
-    python = a.python or ("python" if os.name == "nt" else "python3")
+    # Prefer the interpreter that is running this script: it is guaranteed to
+    # exist, whereas a bare "python" may not be on PATH (a very common Windows
+    # failure mode — the hook then fails silently forever).
+    python = a.python or sys.executable.replace("\\", "/")
     command = build_command(python)
 
     if a.client == "all":

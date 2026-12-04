@@ -54,7 +54,7 @@ Stop 钩子  ──stdin──▶  handoff.py hook
 
 如果某个客户端没传 `last_assistant_message`，脚本会退回解析 `transcript_path`（JSONL）的尾部，老版本也能用。
 
-只要求 Python 3.8+，无第三方依赖。
+只要求 Python 3.9+（在 3.9–3.13 上测过），无第三方依赖。
 
 ## 30 秒上手
 
@@ -82,9 +82,22 @@ python scripts/handoff.py prune   --cwd .            # 归档（默认）
 python scripts/handoff.py prune   --cwd . --hard     # 真删
 ```
 
+卸载钩子（会先备份 settings.json，只删自己的条目）：
+
+```bash
+python scripts/install.py --uninstall
+```
+
 ## 配置
 
-`handoff.py` 同目录的 `config.json`，或 `~/.handoff/config.json`，或环境变量 `HANDOFF_CONFIG` 指向的文件：
+**开箱即用，不改配置也能跑** —— 默认值内置在脚本里。要改才需要建配置文件：
+
+```bash
+cp config.example.json config.json
+```
+
+查找顺序：`$HANDOFF_CONFIG` → `handoff.py` 同目录的 `config.json` → `~/.handoff/config.json`。
+三处都没有就走内置默认值，所以直接 clone 下来零配置可用。
 
 ```json
 {

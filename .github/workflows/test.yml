@@ -1,0 +1,32 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: py${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Smoke tests
+        run: python tests/test_smoke.py
+
+      - name: CLI sanity (init + status in a temp dir)
+        shell: bash
+        run: |
+          tmp="$(mktemp -d)"
+          python scripts/handoff.py init --cwd "$tmp"
+          python scripts/handoff.py status --cwd "$tmp"

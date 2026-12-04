@@ -555,9 +555,13 @@ def main() -> int:
     if a.cmd == "hook":
         return hook_main()
 
-    project, _ = find_doc(a.cwd)
-    if not project and a.cmd == "init" and os.path.isdir(a.cwd):
+    # `init` always targets the given directory itself. Walking upwards here
+    # would silently refuse to create a nested doc whenever a parent folder
+    # already has one (monorepos, sub-packages) — and report it as "exists".
+    if a.cmd == "init":
         project = os.path.abspath(a.cwd)
+    else:
+        project, _ = find_doc(a.cwd)
     if not project:
         print(f"未找到交接文档（在 {a.cwd} 向上 {MAX_DEPTH} 层内查找）。先运行：handoff.py init --cwd .")
         return 1

@@ -56,7 +56,7 @@ Same payload shape across clients, so one script serves all of them:
 
 If a client omits `last_assistant_message`, the script falls back to parsing the tail of `transcript_path` (JSONL), so older versions still work.
 
-Requires Python 3.8+. No dependencies.
+Requires Python 3.9+ (tested on 3.9–3.13). No dependencies.
 
 ## Quick start
 
@@ -84,9 +84,24 @@ python scripts/handoff.py prune   --cwd .            # archive (default)
 python scripts/handoff.py prune   --cwd . --hard     # actually delete
 ```
 
+Uninstall (restores nothing but removes our entries; a backup is written first):
+
+```bash
+python scripts/install.py --uninstall
+```
+
 ## Configuration
 
-`config.json` next to `handoff.py`, or `~/.handoff/config.json`, or `$HANDOFF_CONFIG`:
+Defaults live in the script — you only need a config file if you want to change
+something. Copy the example and edit it:
+
+```bash
+cp config.example.json config.json
+```
+
+Placement, in order of precedence: `$HANDOFF_CONFIG` → `config.json` next to
+`handoff.py` → `~/.handoff/config.json`. If none exists, the built-in defaults
+apply, so a plain checkout works with zero setup.
 
 ```json
 {
