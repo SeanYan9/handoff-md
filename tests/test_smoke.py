@@ -15,6 +15,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
 import handoff as h  # noqa: E402
 
 
+def slurp(path):
+    """Path-or-nothing read; keeps the suite free of ResourceWarnings."""
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
 class SummaryTest(unittest.TestCase):
     def test_picks_substance_over_filler(self):
         msg = "好的，我来看看。\n\n## 结论\n把保留窗口从 15 天改成 30 天，并同步了六份 AGENTS.md。"
@@ -91,7 +97,7 @@ class DocumentTest(unittest.TestCase):
 
     def test_header_rewritten_on_each_write(self):
         h.do_append(self.proj, "触发一次重写", "")
-        text = open(os.path.join(self.proj, "交接.md"), encoding="utf-8").read()
+        text = slurp(os.path.join(self.proj, "交接.md"))
         self.assertEqual(text.count("- 滚动窗口："), 1)
         self.assertEqual(text.count("- 最后更新："), 1)
 
@@ -110,6 +116,100 @@ class HookPayloadTest(unittest.TestCase):
             self.assertIn("transcript", h.summary_from_transcript(p))
         finally:
             shutil.rmtree(root, ignore_errors=True)
+
+
+class EventTest(unittest.TestCase):
+    """Stop vs PreCompact: different payloads, same one-line outcome."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="handoff-event-")
+        self.proj = os.path.join(self.root, "proj")
+        os.makedirs(self.proj)
+        h.do_init(self.proj)
+        self.doc = os.path.join(self.proj, "交接.md")
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _payload(self, event, **kw):
+        p = {"session_id": "abcd1234-5678-90ab-cdef-1234567890ab",
+             "cwd": self.proj, "hook_event_name": event, "stop_hook_active": False}
+        p.update(kw)
+        return p
+
+    def test_stop_writes_one_line(self):
+        ok = h.handle_payload(self._payload("Stop", last_assistant_message="结论：把窗口改成 30 天。"))
+        self.assertTrue(ok)
+        text = slurp(self.doc)
+        self.assertIn("把窗口改成 30 天", text)
+
+    def test_precompact_falls_back_to_transcript_and_tags_entry(self):
+        import json
+        tp = os.path.join(self.root, "t.jsonl")
+        with open(tp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "压缩前记下来的关键决策。"}]}}) + "\n")
+        # PreCompact carries no last_assistant_message at all
+        ok = h.handle_payload(self._payload("PreCompact", transcript_path=tp, trigger="auto"))
+        self.assertTrue(ok)
+        text = slurp(self.doc)
+        self.assertIn("压缩前", text)
+        self.assertIn("关键决策", text)
+
+    def test_unknown_event_is_ignored(self):
+        self.assertFalse(h.handle_payload(self._payload("PreToolUse", last_assistant_message="不该写进去")))
+
+    def test_duplicate_precompact_is_deduped(self):
+        import json
+        tp = os.path.join(self.root, "t.jsonl")
+        with open(tp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": "同一条结论。"}]}}) + "\n")
+        p = self._payload("PreCompact", transcript_path=tp)
+        self.assertTrue(h.handle_payload(p))
+        self.assertFalse(h.handle_payload(p))
+
+
+class ConcurrencyTest(unittest.TestCase):
+    """Two clients ending a turn at once must not overwrite each other."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="handoff-race-")
+        self.proj = os.path.join(self.root, "proj")
+        os.makedirs(self.proj)
+        h.do_init(self.proj)
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_parallel_writers_keep_every_line(self):
+        import threading
+
+        writers = [("aaaa1111", "写手 A"), ("bbbb2222", "写手 B")]
+        N = 6
+
+        def work(sid, label):
+            for i in range(N):
+                h.do_append(self.proj, f"{label} 的第 {i} 条", sid)
+
+        ts = [threading.Thread(target=work, args=w) for w in writers]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+
+        text = slurp(os.path.join(self.proj, "交接.md"))
+        body = text.split(h.MARK, 1)[1]
+        got = [l for l in body.splitlines() if h.ENTRY_RE.match(l.strip())]
+        self.assertEqual(len(got), 2 * N, "并发写丢失了条目：\n" + "\n".join(got))
+        for sid_label in ("写手 A", "写手 B"):
+            self.assertEqual(sum(sid_label in l for l in got), N)
+
+    def test_update_doc_reports_nothing_to_do(self):
+        def nothing(_text):
+            return None
+        self.assertFalse(h.update_doc(os.path.join(self.proj, "交接.md"), nothing))
 
 
 if __name__ == "__main__":

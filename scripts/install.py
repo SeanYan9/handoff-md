@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-install.py — register (or remove) the handoff Stop hook.
+install.py — register (or remove) the handoff hooks.
 
 It edits the *user-level* settings.json of each agent, never the project one,
 and always writes a timestamped backup next to the original file first.
@@ -9,16 +9,24 @@ and always writes a timestamped backup next to the original file first.
     python install.py                     # auto-detect, ask before writing
     python install.py --client claude     # one client only
     python install.py --client all --yes  # no prompt (for scripts)
+    python install.py --events Stop       # skip PreCompact (old clients)
     python install.py --uninstall         # remove our entries
     python install.py --dry-run           # show what would change
 
-The registered command is:
+Two events are registered by default:
 
-    python "…/scripts/handoff.py" hook
+    Stop        — the turn ended
+    PreCompact  — the context is about to be compressed (no Stop follows)
+
+The registered command is the same for both; the script reads
+`hook_event_name` from the payload:
+
+    "…/python.exe" "…/scripts/handoff.py" hook
 
 It uses forward slashes and quotes so the same string works under cmd.exe,
-PowerShell, Git Bash and zsh. If your `python` is not on PATH, pass
---python "C:/path/to/python.exe".
+PowerShell, Git Bash and zsh. The interpreter defaults to the one running this
+installer — a bare `python` is very often not on PATH on Windows, and the hook
+would then fail silently on every single turn. Pass --python to override.
 """
 
 from __future__ import annotations
@@ -80,54 +88,72 @@ def build_command(python: str) -> str:
     return f'"{python}" "{SCRIPT}" hook'
 
 
-def has_ours(data: dict) -> bool:
-    for grp in data.get("hooks", {}).get("Stop", []) or []:
-        for h in grp.get("hooks", []) or []:
-            if MARK in (h.get("command") or ""):
-                return True
-    return False
+def has_ours(data: dict) -> set:
+    """Which hook events already carry one of our commands."""
+    found = set()
+    hooks = data.get("hooks") or {}
+    for ev, groups in hooks.items():
+        if not isinstance(groups, list):
+            continue
+        for grp in groups:
+            for hk in (grp.get("hooks") or []):
+                if MARK in (hk.get("command") or ""):
+                    found.add(ev)
+    return found
 
 
-def add_hook(data: dict, command: str) -> dict:
+def add_hook(data: dict, command: str, events: list) -> dict:
     hooks = data.setdefault("hooks", {})
-    stop = hooks.setdefault("Stop", [])
-    if not isinstance(stop, list):
-        raise SystemExit("hooks.Stop 格式异常（不是数组），请手动检查后重试。")
-    stop.append({
-        "matcher": "",
-        "hooks": [{"type": "command", "command": command, "timeout": 10}],
-    })
+    for ev in events:
+        groups = hooks.setdefault(ev, [])
+        if not isinstance(groups, list):
+            raise SystemExit(f"hooks.{ev} 格式异常（不是数组），请手动检查后重试。")
+        groups.append({
+            "matcher": "",
+            "hooks": [{"type": "command", "command": command, "timeout": 10}],
+        })
     return data
 
 
 def remove_hook(data: dict) -> tuple[dict, int]:
-    hooks = data.get("hooks", {})
-    stop = hooks.get("Stop", [])
-    if not isinstance(stop, list):
-        return data, 0
-    kept, removed = [], 0
-    for grp in stop:
-        cmds = [h for h in grp.get("hooks", []) or [] if MARK in (h.get("command") or "")]
-        if cmds:
-            removed += len(cmds)
-            rest = [h for h in grp.get("hooks", []) or [] if MARK not in (h.get("command") or "")]
-            if rest:
-                grp["hooks"] = rest
+    """Drop our entries from every event, leaving other people's hooks alone."""
+    hooks = data.get("hooks") or {}
+    removed = 0
+    for ev, groups in list(hooks.items()):
+        if not isinstance(groups, list):
+            continue
+        kept = []
+        for grp in groups:
+            ours = [h for h in (grp.get("hooks") or []) if MARK in (h.get("command") or "")]
+            if ours:
+                removed += len(ours)
+                rest = [h for h in (grp.get("hooks") or []) if MARK not in (h.get("command") or "")]
+                if rest:
+                    grp["hooks"] = rest
+                    kept.append(grp)
+            else:
                 kept.append(grp)
+        if kept:
+            hooks[ev] = kept
         else:
-            kept.append(grp)
-    hooks["Stop"] = kept
+            hooks.pop(ev, None)
     return data, removed
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Register the handoff Stop hook")
+    ap = argparse.ArgumentParser(description="Register the handoff hooks")
     ap.add_argument("--client", default="auto", choices=["auto", "all", *CLIENTS])
     ap.add_argument("--python", default="", help="interpreter used in the hook command")
+    ap.add_argument("--events", default="Stop,PreCompact",
+                    help="comma separated; use --events Stop if a client rejects PreCompact")
     ap.add_argument("--uninstall", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true", help="do not prompt")
     a = ap.parse_args()
+
+    events = [e.strip() for e in a.events.split(",") if e.strip()]
+    if not events:
+        raise SystemExit("--events 不能为空")
 
     # Prefer the interpreter that is running this script: it is guaranteed to
     # exist, whereas a bare "python" may not be on PATH (a very common Windows
@@ -146,6 +172,7 @@ def main() -> int:
         targets = [a.client]
 
     print(f"command : {command}")
+    print(f"events  : {', '.join(events)}")
     print(f"targets : {', '.join(CLIENTS[t][0] for t in targets)}\n")
 
     for key in targets:
@@ -166,12 +193,14 @@ def main() -> int:
             print(f"[{label}] 已移除 {removed} 条；备份 → {backup or '（原文件不存在）'}")
             continue
 
-        if has_ours(data):
-            print(f"[{label}] 已注册，跳过（如需更换解释器先 --uninstall）")
+        have = has_ours(data)
+        missing = [e for e in events if e not in have]
+        if not missing:
+            print(f"[{label}] 已注册（{', '.join(sorted(have))}），跳过（如需更换解释器先 --uninstall）")
             continue
 
         if a.dry_run:
-            print(f"[{label}] dry-run：将写入 {path}")
+            print(f"[{label}] dry-run：将写入 {path}（{'、'.join(missing)}）")
             continue
 
         if not a.yes and not exists:
@@ -181,9 +210,9 @@ def main() -> int:
                 print(f"[{label}] 跳过")
                 continue
 
-        data = add_hook(data, command)
+        data = add_hook(data, command, missing)
         backup = save_json(path, data)
-        print(f"[{label}] 已注册 → {path}")
+        print(f"[{label}] 已注册 {'、'.join(missing)} → {path}")
         if backup:
             print(f"          备份：{backup}")
             print(f"          回滚：copy \"{backup}\" \"{path}\"")

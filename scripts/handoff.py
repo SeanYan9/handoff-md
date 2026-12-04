@@ -33,6 +33,11 @@ Works with any agent that exposes a Stop / agent-end hook with this payload
     {"session_id": "...", "cwd": "...", "hook_event_name": "Stop",
      "last_assistant_message": "...", "stop_hook_active": false, ...}
 
+`PreCompact` is handled too. That event fires before the client compresses the
+conversation, usually on the densest turn of the session, and never reaches
+Stop — so without it the most valuable entries are the ones you lose. It has
+no `last_assistant_message`, so the summary is read from `transcript_path`.
+
 If `last_assistant_message` is missing, it falls back to parsing the tail of
 `transcript_path` (JSONL).
 
@@ -45,7 +50,7 @@ Subcommands
   init   --cwd P           create the doc + .handoff/ for a new project
   doctor --cwd P           check config, hook registration, doc health
 
-Zero dependencies. Python 3.8+. Windows / macOS / Linux.
+Zero dependencies. Python 3.9+. Windows / macOS / Linux.
 """
 
 from __future__ import annotations
@@ -55,8 +60,18 @@ import datetime as dt
 import hashlib
 import json
 import os
+import random
 import re
 import sys
+import time
+import uuid
+
+VERSION = "0.2.0"
+
+# Hooks we understand. Stop fires when a turn ends; PreCompact fires before
+# the client compresses the context — that turn is usually the densest one and
+# never reaches Stop, so skipping it loses the best entries.
+EVENTS = ("Stop", "SubagentStop", "PreCompact")
 
 # --------------------------------------------------------------------------
 # defaults (all overridable via config.json)
@@ -150,6 +165,110 @@ def write_text(path: str, text: str) -> None:
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     os.replace(tmp, path)
+
+
+def _fingerprint(path: str):
+    """Content hash, not stat(). Windows bumps mtime lazily (~16 ms), so two
+    writes in the same tick share (mtime_ns, size) and a stat-based check
+    cannot tell them apart — the exact case we need it to catch."""
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha1(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+class _DocLock:
+    """Cross-process lock built on O_CREAT|O_EXCL, which is atomic on POSIX
+    and on Windows. Not a byte-range lock: no portable one exists across
+    cmd.exe / bash / separate processes.
+
+    Never blocks longer than `timeout`. A hook that stalls the agent's turn is
+    worse than a lost line, so on timeout it gives up and lets the caller
+    proceed unlocked — the content fingerprint in update_doc is still there as
+    a second line of defence.
+    """
+
+    def __init__(self, doc: str, timeout: float = 1.5, stale: float = 10.0):
+        self.path = doc + ".lock"
+        self.timeout = timeout
+        self.stale = stale
+        self.held = False
+
+    def __enter__(self):
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, f"{os.getpid()} {time.time():.3f}".encode())
+                finally:
+                    os.close(fd)
+                self.held = True
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - os.stat(self.path).st_mtime > self.stale:
+                        os.unlink(self.path)   # holder died without releasing
+                        continue
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    return self            # unlocked fallback, not fatal
+                time.sleep(0.01 + random.random() * 0.02)
+
+    def __exit__(self, *exc):
+        if self.held:
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+        return False
+
+
+def update_doc(doc: str, transform, retries: int = 6):
+    """Read-modify-write, serialised by a lock file and verified by content.
+
+    Two clients (or two windows of the same client, or two threads) can end a
+    turn at the same moment. Both read the doc, both write, and the later
+    write silently drops the earlier line — a real loss with no error anywhere.
+
+    Two bugs worth remembering, both found by
+    `test_parallel_writers_keep_every_line`:
+
+    1. The scratch file was named after the pid alone. Two *threads* share a
+       pid, so they overwrote each other's temp file and one side's lines
+       vanished entirely.
+    2. The staleness check used (mtime_ns, size). Windows updates mtime
+       lazily, so two writes in the same tick produce an identical
+       fingerprint and the check passes when it must not.
+
+    `transform(text)` returns the new document text, or None to mean
+    "nothing to do" (duplicate / empty). Returns True if a write happened.
+    """
+    with _DocLock(doc):
+        for attempt in range(retries):
+            before = _fingerprint(doc)
+            if before is None:
+                return False
+            new = transform(read_text(doc))
+            if new is None:
+                return False
+            tmp = f"{doc}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(new)
+                if _fingerprint(doc) == before:
+                    os.replace(tmp, doc)
+                    return True
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+            time.sleep(0.015 * (attempt + 1))
+    return False
 
 
 def today() -> dt.date:
@@ -304,15 +423,15 @@ def archive_entries(project: str, entries: list[tuple[str, str]]) -> int:
 # --------------------------------------------------------------------------
 # commands
 # --------------------------------------------------------------------------
-def do_prune(project: str, days: int, hard: bool = False, dry: bool = False):
-    doc = os.path.join(project, DOC_NAMES[0])
+def _doc_path(project: str) -> str | None:
     for name in DOC_NAMES:
-        if os.path.isfile(os.path.join(project, name)):
-            doc = os.path.join(project, name)
-            break
-    head, body = split_doc(read_text(doc))
-    cutoff = today() - dt.timedelta(days=days)
+        cand = os.path.join(project, name)
+        if os.path.isfile(cand):
+            return cand
+    return None
 
+
+def _split_expired(body: list[str], cutoff: dt.date):
     keep, drop = [], []
     for ln in body:
         m = ENTRY_RE.match(ln.strip())
@@ -326,41 +445,67 @@ def do_prune(project: str, days: int, hard: bool = False, dry: bool = False):
                 drop.append((m.group(1), ln))
                 continue
         keep.append(ln)
+    return keep, drop
 
-    if not dry and drop and not hard:
+
+def do_prune(project: str, days: int, hard: bool = False, dry: bool = False):
+    doc = _doc_path(project)
+    if not doc:
+        return 0, 0
+    cutoff = today() - dt.timedelta(days=days)
+
+    if dry:
+        _, body = split_doc(read_text(doc))
+        keep, drop = _split_expired(body, cutoff)
+        return len(drop), len(keep)
+
+    captured = {"drop": [], "keep": 0}
+
+    def transform(text: str):
+        head, body = split_doc(text)
+        keep, drop = _split_expired(body, cutoff)
+        captured["keep"] = len(keep)
+        if not drop:
+            return None            # nothing to move — don't touch the file
+        captured["drop"] = drop
+        return join_doc(head, keep, days)
+
+    if not update_doc(doc, transform):
+        _, body = split_doc(read_text(doc))
+        return 0, len(body)
+    drop = captured["drop"]
+    if drop and not hard:
         archive_entries(project, drop)
-    if not dry:
-        write_text(doc, join_doc(head, keep, days))
-    return len(drop), len(keep)
+    return len(drop), captured["keep"]
 
 
 def do_append(project: str, summary: str, session: str = "", days: int | None = None,
-              hard: bool = False) -> bool:
+              hard: bool = False, tag: str = "") -> bool:
     days = days or DAYS
     if not summary:
         return False
-    doc = None
-    for name in DOC_NAMES:
-        cand = os.path.join(project, name)
-        if os.path.isfile(cand):
-            doc = cand
-            break
+    doc = _doc_path(project)
     if not doc:
         return False
 
-    head, body = split_doc(read_text(doc))
-    now = dt.datetime.now()
-    line = f"- {now.strftime('%Y-%m-%d %H:%M')} ｜ {(session or '')[:8]} ｜ {summary}"
+    sess = (session or "")[:8]
+    text = (tag + summary).strip()
+    stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    line = f"- {stamp} ｜ {sess} ｜ {text}"
 
-    for prev in reversed(body):
-        pm = ENTRY_RE.match(prev.strip())
-        if pm:
-            if pm.group(3) == (session or "")[:8] and pm.group(4).strip() == summary.strip():
-                return False
-            break
+    def transform(old: str):
+        head, body = split_doc(old)
+        for prev in reversed(body):
+            pm = ENTRY_RE.match(prev.strip())
+            if pm:
+                if pm.group(3) == sess and pm.group(4).strip() == text.strip():
+                    return None
+                break
+        body.append(line)
+        return join_doc(head, body, days)
 
-    body.append(line)
-    write_text(doc, join_doc(head, body, days))
+    if not update_doc(doc, transform):
+        return False
 
     eff = days
     for _ in range(2):
@@ -422,15 +567,11 @@ def do_status(project: str, days: int = DAYS) -> int:
 
 def do_doctor(project: str) -> int:
     print("== handoff doctor ==")
+    print(f"version     : {VERSION}")
     print(f"python      : {sys.version.split()[0]}  ({sys.executable})")
     print(f"config      : days={DAYS}, doc={DOC_NAMES[0]}, state_dir={STATE_DIR}")
 
-    doc = None
-    for name in DOC_NAMES:
-        cand = os.path.join(project, name)
-        if os.path.isfile(cand):
-            doc = cand
-            break
+    doc = _doc_path(project)
     print(f"document    : {doc or '未找到 → 运行 init'}")
     if doc:
         print(f"size        : {os.path.getsize(doc)/1024:.1f} KB (guard {SIZE_GUARD//1024} KB)")
@@ -447,16 +588,73 @@ def do_doctor(project: str) -> int:
             continue
         try:
             data = json.load(open(sp, encoding="utf-8"))
-            cmds = [
-                h.get("command", "")
-                for grp in data.get("hooks", {}).get("Stop", [])
-                for h in grp.get("hooks", [])
-            ]
-            hit = any("handoff.py" in c for c in cmds)
-            print(f"hook {label:<11}: {'已注册' if hit else '未注册'}")
+            hooks = data.get("hooks", {}) or {}
+            hit = []
+            for ev in ("Stop", "PreCompact"):
+                cmds = [
+                    h.get("command", "")
+                    for grp in (hooks.get(ev) or [])
+                    for h in (grp.get("hooks") or [])
+                ]
+                if any("handoff.py" in c for c in cmds):
+                    hit.append(ev)
+            state = ("已注册 " + "/".join(hit)) if hit else "未注册"
+            print(f"hook {label:<11}: {state}")
         except Exception as e:
             print(f"hook {label:<11}: 读取失败（{e}）")
     return 0
+
+
+def handle_payload(payload: dict) -> bool:
+    """Turn one hook payload into at most one new log line. Returns True if written."""
+    event = payload.get("hook_event_name")
+    if event not in EVENTS:
+        return False
+
+    cwd = payload.get("cwd") or os.getcwd()
+    msg = payload.get("last_assistant_message") or ""
+    if not msg and payload.get("transcript_path"):
+        # PreCompact never carries last_assistant_message: the turn is not over.
+        msg = summary_from_transcript(payload["transcript_path"])
+    if not msg:
+        return False
+
+    project, _ = find_doc(cwd)
+    if not project:
+        return False
+
+    summary = make_summary(msg)
+    if len(summary) < 4:
+        return False
+
+    tag = ""
+    if event == "PreCompact":
+        tag = f"（压缩前·{payload.get('trigger') or 'auto'}）"
+    summary = tag + summary
+
+    sid = (payload.get("session_id") or "").replace("-", "")
+    sp = state_path(project)
+    try:
+        with open(sp, encoding="utf-8") as f:
+            st = json.load(f)
+    except Exception:
+        st = {}
+    digest = hashlib.md5(summary.encode("utf-8")).hexdigest()
+    if st.get(sid) == digest:
+        return False
+
+    if not do_append(project, summary, sid):
+        return False
+
+    st[sid] = digest
+    if len(st) > 80:
+        st = dict(list(st.items())[-80:])
+    try:
+        with open(sp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+    except Exception:
+        pass
+    return True
 
 
 def hook_main() -> int:
@@ -465,44 +663,7 @@ def hook_main() -> int:
         payload = json.loads(raw)
     except Exception:
         return 0
-
-    if payload.get("hook_event_name") not in ("Stop", "SubagentStop"):
-        return 0
-
-    cwd = payload.get("cwd") or os.getcwd()
-    msg = payload.get("last_assistant_message") or ""
-    if not msg and payload.get("transcript_path"):
-        msg = summary_from_transcript(payload["transcript_path"])
-    if not msg:
-        return 0
-
-    project, _ = find_doc(cwd)
-    if not project:
-        return 0
-
-    summary = make_summary(msg)
-    if len(summary) < 4:
-        return 0
-
-    sid = (payload.get("session_id") or "").replace("-", "")
-    sp = state_path(project)
-    try:
-        st = json.load(open(sp, encoding="utf-8"))
-    except Exception:
-        st = {}
-    digest = hashlib.md5(summary.encode("utf-8")).hexdigest()
-    if st.get(sid) == digest:
-        return 0
-
-    if do_append(project, summary, sid):
-        st[sid] = digest
-        if len(st) > 80:
-            st = dict(list(st.items())[-80:])
-        try:
-            with open(sp, "w", encoding="utf-8") as f:
-                json.dump(st, f, ensure_ascii=False)
-        except Exception:
-            pass
+    handle_payload(payload)
     return 0
 
 
@@ -538,6 +699,7 @@ def main() -> int:
         pass
 
     ap = argparse.ArgumentParser(prog="handoff", description="Stop-hook session handoff log")
+    ap.add_argument("--version", action="version", version=f"handoff {VERSION}")
     sub = ap.add_subparsers(dest="cmd")
     for name in ("hook", "note", "prune", "status", "init", "doctor"):
         p = sub.add_parser(name)
