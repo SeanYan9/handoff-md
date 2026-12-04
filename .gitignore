@@ -1,0 +1,16 @@
+# python
+__pycache__/
+*.py[cod]
+
+# local test scratch
+.tmp-*/
+*.tmp
+
+# per-project machine state (dedup hashes) — see README
+.handoff/
+
+# editors / os
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

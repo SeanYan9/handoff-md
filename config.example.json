@@ -1,0 +1,9 @@
+{
+  "days": 30,
+  "doc_names": ["交接.md", "HANDOFF.md", "handoff.md"],
+  "archive_dir": "交接归档",
+  "state_dir": ".handoff",
+  "max_depth": 6,
+  "size_guard_kb": 96,
+  "summary_limit": 120
+}
